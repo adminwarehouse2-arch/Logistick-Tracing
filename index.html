@@ -1762,6 +1762,69 @@
   const SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbwJVXvi6XmTqsYugyyniEVi3UdGbBnOR5jtQyerhqMRI2weOmISSeUFcokfQzTp6zEp/exec';
   const CACHE_KEY = 'gr_logistics_cache_v6';
   const SESSION_KEY = 'gr_logistics_user_session_v1';
+  const QUEUE_KEY = 'gr_logistics_pending_queue_v1';
+
+  function loadPendingQueue() {
+    try { return JSON.parse(localStorage.getItem(QUEUE_KEY) || '[]'); } catch (e) { return []; }
+  }
+  function savePendingQueue(q) {
+    try { localStorage.setItem(QUEUE_KEY, JSON.stringify(q)); } catch (e) {}
+  }
+
+  async function postToScript(payload, timeoutMs = 45000) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(SCRIPT_URL, {
+        method: 'POST',
+        redirect: 'follow',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(payload),
+        signal: controller.signal
+      });
+      const text = await res.text();
+      let json = null;
+      try { json = JSON.parse(text); } catch (e) {
+        throw new Error('Respons server bukan JSON (cek Deploy > Who has access: Anyone)');
+      }
+      if (json.status !== 'success') throw new Error(json.message || 'Server mengembalikan status error');
+      return json;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function flushPendingQueue() {
+    const queue = loadPendingQueue();
+    if (!queue.length) {
+      pendingUploads = 0;
+      updateQueueBadge();
+      return;
+    }
+    const remaining = [];
+    for (let i = 0; i < queue.length; i++) {
+      const entry = queue[i];
+      try {
+        await postToScript(entry.payload);
+        if (entry.tempId) {
+          allDeliveries = allDeliveries.filter(d => d.rowIndex !== entry.tempId);
+          deliveryByRowMap.delete(entry.tempId);
+        }
+      } catch (err) {
+        remaining.push(entry);
+      }
+    }
+    savePendingQueue(remaining);
+    pendingUploads = remaining.length;
+    updateQueueBadge();
+    if (queue.length !== remaining.length) {
+      saveToLocalCache();
+      syncDataBackground(false);
+    }
+  }
+
+  window.addEventListener('online', () => flushPendingQueue());
+
 
   let allUsers = [];
   let currentUser = null;
@@ -2946,12 +3009,15 @@
     updateQueueBadge();
 
     try {
-      await fetch(SCRIPT_URL, { method: 'POST', body: JSON.stringify(payload) });
+      await postToScript(payload);
       syncDataBackground(false);
     } catch (err) {
-      alert('Gagal menyimpan perubahan ke server: ' + err.message);
+      const queue = loadPendingQueue();
+      queue.push({ payload, createdAt: Date.now() });
+      savePendingQueue(queue);
+      alert('⚠️ Koneksi terputus — perubahan disimpan di antrean & akan otomatis dikirim saat sinyal kembali.');
     } finally {
-      pendingUploads = Math.max(0, pendingUploads - 1);
+      pendingUploads = loadPendingQueue().length;
       updateQueueBadge();
     }
   });
@@ -3082,31 +3148,25 @@
     pendingUploads++;
     updateQueueBadge();
 
-    fetch(SCRIPT_URL, {
-      method: 'POST',
-      body: JSON.stringify(payload)
-    })
-    .then(res => res.json())
-    .then(result => {
-      if (result.status === 'success') {
+    postToScript(payload)
+      .then(() => {
         msg.className = 'status-msg success';
+        msg.style.color = '';
         msg.textContent = '✅ Data awal berhasil tersimpan! Silakan lengkapi di Halaman 2 saat sampai di tujuan.';
         syncDataBackground(false);
-      } else {
-        throw new Error(result.message);
-      }
-    })
-    .catch(err => {
-      msg.className = 'status-msg error';
-      msg.textContent = '❌ Gagal kirim ke server: ' + err.message;
-      allDeliveries = allDeliveries.filter(d => d.rowIndex !== tempId);
-      deliveryByRowMap.delete(tempId);
-      saveToLocalCache();
-    })
-    .finally(() => {
-      pendingUploads = Math.max(0, pendingUploads - 1);
-      updateQueueBadge();
-    });
+      })
+      .catch(() => {
+        const queue = loadPendingQueue();
+        queue.push({ tempId, payload, createdAt: Date.now() });
+        savePendingQueue(queue);
+        msg.className = 'status-msg';
+        msg.style.color = '#b45309';
+        msg.textContent = '⚠️ Koneksi terputus — laporan disimpan di antrean & akan otomatis dikirim saat sinyal kembali.';
+      })
+      .finally(() => {
+        pendingUploads = loadPendingQueue().length;
+        updateQueueBadge();
+      });
   });
 
   window.addEventListener('DOMContentLoaded', () => {
@@ -3123,6 +3183,10 @@
         }
       }
     } catch (e) {}
+
+    pendingUploads = loadPendingQueue().length;
+    updateQueueBadge();
+    flushPendingQueue();
 
     syncDataBackground(false);
     setTimeout(() => detectLocation(false), 600);
